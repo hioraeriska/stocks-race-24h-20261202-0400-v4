@@ -139,6 +139,12 @@ function shouldExitTrend(t120: number, peak: number): boolean {
   return t120 < RIDER_SELL || t120 < peak - RIDER_DROP;
 }
 
+// Remember the best 120-minute return seen on a ride, so the peak-drop
+// exit measures the dip from the ride's high, not from entry.
+function trackPeak(s: string, t120: number): void {
+  if (t120 > peak120[s]) peak120[s] = t120;
+}
+
 // Size a trend entry to the 50% weight cap: up to $500, never more than
 // half of current equity, so the buy always fits the cap even after a loss.
 function capSize(equity: bigint): bigint {
@@ -158,6 +164,15 @@ function churnDue(bar: number, cash: bigint): boolean {
   return bar >= CHURN_FROM && bar <= CHURN_TO && bar % CHURN_EVERY === 0 && churnDone < CHURN_MAX && cash >= CHURN_SIZE;
 }
 
+// Send one $1 SPYX filler buy when the filler schedule says it is due,
+// and count it.
+function pushChurnBuy(orders: OrderInput[], bar: number, cash: bigint): void {
+  if (churnDue(bar, cash)) {
+    orders.push({ side: 'buy', symbol: 'SPYX', notional_quote_units: CHURN_SIZE, max_slippage_bps: MAX_SLIPPAGE_BPS });
+    churnDone += 1;
+  }
+}
+
 // Record one bar's close; a missing close carries the previous one forward
 // (or 0 before the first bar) so the trailing returns never see a gap.
 function recordClose(hist: number[], close: bigint | null): void {
@@ -169,6 +184,12 @@ function recordClose(hist: number[], close: bigint | null): void {
 function recordDepth(hist: number[], depth: bigint[] | null): void {
   const d = depth === null || depth.length === 0 ? null : depth[0];
   hist.push(d === null ? (hist.length > 0 ? hist[hist.length - 1] : 0) : Number(d));
+}
+
+// Record one bar for a symbol: its close and its pool depth at the close.
+function recordBar(s: string, close: bigint | null, depth: bigint[] | null): void {
+  recordClose(closes[s], close);
+  recordDepth(depths[s], depth);
 }
 
 await runBars({
@@ -209,8 +230,7 @@ await runBars({
 
     // Race mode: record closes and depths, then ride strong 120-minute trends.
     for (const s of SYMBOLS) {
-      recordClose(closes[s], state.close(s));
-      recordDepth(depths[s], state.depthAt(s));
+      recordBar(s, state.close(s), state.depthAt(s));
     }
     for (const s of SYMBOLS) {
       const qty = state.positions.get(s)?.qty ?? 0n;
@@ -227,7 +247,7 @@ await runBars({
           peak120[s] = t120;
         }
       } else {
-        if (t120 > peak120[s]) peak120[s] = t120;
+        trackPeak(s, t120);
         if (shouldExitTrend(t120, peak120[s])) {
           if (qty > 0n) {
             orders.push({ side: 'sell', symbol: s, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
@@ -237,10 +257,7 @@ await runBars({
       }
     }
     // Filler trades so the entry clears the 20-trade bar.
-    if (churnDue(bar, state.cash)) {
-      orders.push({ side: 'buy', symbol: 'SPYX', notional_quote_units: CHURN_SIZE, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      churnDone += 1;
-    }
+    pushChurnBuy(orders, bar, state.cash);
     decidedCount += orders.length;
     return orders;
   },
